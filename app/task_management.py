@@ -32,7 +32,7 @@ MAX_BYTES = 2 * 1024 * 1024
 SAFE_COLUMNS = tuple((
     "type,name,target,command,win_start,win_end,click_btn,btn_text,btn_emoji,click_times,click_interval,"
     "success_kw,fail_kw,points_pat,is_chat,retries,signin_captcha,groups,keywords,action,reply_text,"
-    "poll_interval,custom_steps,custom_trigger,chain_retry,cooldown,cooldown_unlimited,success_window_seconds,enabled,command_delay,button_delay,refresh_buttons,button_mode,popup_success_kw,popup_fail_kw,signin_independent,signin_second_enabled,signin_second_start,signin_second_end,icon_url,result_delay,result_timeout,result_mode,scheduled_at,history_first,"
+    "poll_interval,custom_steps,custom_trigger,chain_retry,cooldown,cooldown_unlimited,success_window_seconds,enabled,command_delay,button_delay,refresh_buttons,button_mode,popup_success_kw,popup_fail_kw,signin_independent,signin_second_enabled,signin_second_start,signin_second_end,signin_windows,signin_window_mode,icon_url,result_delay,result_timeout,result_mode,scheduled_at,history_first,"
     "link_mode,link_limit,link_wait,existing_kw,success_reply_enabled,success_reply_text,success_reply_delay,announcement_kw,announcement_button,ai_provider_ids,signin_recognition_mode,signin_image_prompt,signin_image_action,signin_captcha_source,keep_window,ai_flock_enabled,ai_flock_minutes,ai_flock_prompt,ai_flock_provider_ids,ai_flock_reaction,ai_flock_context_messages,ai_flock_message_chars,ai_flock_skill_chars,ai_flock_max_tokens,ai_flock_knowledge_chars,ai_flock_knowledge_on_demand,cc_username,cc_email,cc_last_code,signin_poem_mode,poem_box_wait,poem_delete_on_success,poem_guard_enabled,poem_guard_bot,poem_guard_btn_text,poem_guard_btn_emoji,poem_guard_wait"
 ).split(","))
 # Credentials are stored per-account in settings, never in task rows/exports.
@@ -56,34 +56,35 @@ INTEGER_LIMITS = {
 # Only effective fields are applied; custom windows/delays are NOT scheduled.
 SIGNIN_TYPES = {"signin", "signin_poem"}
 APPLICABILITY = {
-    "win_start": SIGNIN_TYPES | {"keepalive"}, "win_end": SIGNIN_TYPES | {"keepalive"},
-    "signin_captcha_source": SIGNIN_TYPES, "keep_window": {"keepalive"},
+    "win_start": SIGNIN_TYPES | {"keepalive", "redpacket"}, "win_end": SIGNIN_TYPES | {"keepalive", "redpacket"},
+    "signin_captcha_source": SIGNIN_TYPES, "keep_window": {"keepalive", "redpacket"},
     **{k: SIGNIN_TYPES for k in ("command_delay", "button_delay", "result_delay",
                                "refresh_buttons", "click_btn", "btn_text", "btn_emoji",
                                "click_times", "click_interval")},
-    "button_mode": {"signin", "signin_poem", "signin_guard", "scheduled_register", "link_register", "button_register", "code_register", "redpacket"},
+    "button_mode": {"signin", "signin_poem", "signin_guard", "scheduled_register", "link_register", "button_register", "code_register", "whitelist_register", "redpacket"},
     "popup_success_kw": SIGNIN_TYPES, "popup_fail_kw": SIGNIN_TYPES,
     **{key: SIGNIN_TYPES for key in ("signin_independent", "signin_second_enabled",
                                     "signin_second_start", "signin_second_end",
+                                    "signin_windows", "signin_window_mode",
                                     "signin_poem_mode", "poem_box_wait", "poem_delete_on_success")},
     **{key: {"signin_poem"} for key in ("poem_guard_enabled", "poem_guard_bot",
                                         "poem_guard_btn_text", "poem_guard_btn_emoji", "poem_guard_wait")},
-    "btn_text": SIGNIN_TYPES | {"signin_guard"}, "btn_emoji": SIGNIN_TYPES | {"signin_guard"},
-    "result_timeout": {"signin", "signin_poem", "scheduled_register", "link_register", "button_register", "code_register"},
+    "btn_text": SIGNIN_TYPES | {"signin_guard", "whitelist_register"}, "btn_emoji": SIGNIN_TYPES | {"signin_guard"},
+    "result_timeout": {"signin", "signin_poem", "scheduled_register", "link_register", "button_register", "code_register", "whitelist_register"},
     "result_mode": SIGNIN_TYPES,
     "scheduled_at": {"scheduled_register"},
     "history_first": {"scheduled_register"},
     "poll_interval": {"keepalive", "grabcodes"},
     "cooldown": {"keepalive", "grabcodes", "redpacket"},
     "retries": {"signin", "signin_poem", "custom", "keepalive"}, "chain_retry": {"custom"},
-    "link_mode": {"link_register", "code_register"}, "link_limit": {"link_register", "code_register"}, "link_wait": {"link_register", "code_register"},
-    "existing_kw": {"link_register", "button_register", "code_register"}, "success_reply_enabled": {"link_register", "button_register", "code_register", "redpacket"},
+    "link_mode": {"link_register", "code_register", "whitelist_register"}, "link_limit": {"link_register", "code_register", "whitelist_register"}, "link_wait": {"link_register", "code_register", "whitelist_register"},
+    "existing_kw": {"link_register", "button_register", "code_register", "whitelist_register"}, "success_reply_enabled": {"link_register", "button_register", "code_register", "whitelist_register", "redpacket"},
     "cooldown_unlimited": {"keepalive", "grabcodes", "redpacket"}, "success_window_seconds": {"redpacket"},
-    "success_reply_text": {"link_register", "button_register", "code_register", "redpacket"}, "success_reply_delay": {"link_register", "button_register", "code_register", "redpacket"},
+    "success_reply_text": {"link_register", "button_register", "code_register", "whitelist_register", "redpacket"}, "success_reply_delay": {"link_register", "button_register", "code_register", "whitelist_register", "redpacket"},
     "ai_provider_ids": SIGNIN_TYPES,
-    "ai_flock_provider_ids": {"link_register", "button_register", "code_register"},
-    "ai_flock_reaction": {"link_register", "button_register", "code_register"},
-    **{key: {"link_register", "button_register", "code_register"} for key in
+    "ai_flock_provider_ids": {"link_register", "button_register", "code_register", "whitelist_register"},
+    "ai_flock_reaction": {"link_register", "button_register", "code_register", "whitelist_register"},
+    **{key: {"link_register", "button_register", "code_register", "whitelist_register"} for key in
        ("ai_flock_context_messages", "ai_flock_message_chars", "ai_flock_skill_chars", "ai_flock_max_tokens", "ai_flock_knowledge_chars", "ai_flock_knowledge_on_demand")},
 }
 RULE_COLUMNS = ("keywords", "regex", "action", "value", "reaction", "groups", "enabled")
@@ -179,11 +180,11 @@ def _check_fields(data, allowed):
             maximum = 262144 if key in ("custom_steps", "custom_trigger") else 16384
             if not isinstance(value, str) or len(value) > maximum:
                 _bad(f"{key} 必须为字符串且不超过 {maximum} 字符")
-            if key == "type" and value not in ("signin", "signin_poem", "signin_guard", "scheduled_register", "grabcodes", "redpacket", "custom", "keepalive", "link_register", "button_register", "code_register", "cc_register"):
+            if key == "type" and value not in ("signin", "signin_poem", "signin_guard", "scheduled_register", "grabcodes", "redpacket", "custom", "keepalive", "link_register", "button_register", "code_register", "whitelist_register", "cc_register"):
                 _bad("未知任务类型")
             if key == "action" and value not in ("reply", "send"):
                 _bad("任务 action 必须为 reply/send")
-            if key == "signin_recognition_mode" and value not in ("", "none", "captcha", "image", "poem", "text", "emoji"):
+            if key == "signin_recognition_mode" and value not in ("", "none", "captcha", "image", "poem", "text", "emoji", "math"):
                 _bad("验证处理模式无效")
             if key == "signin_captcha_source":
                 picked = {part.strip().lower() for part in re.split(r"[,，+\s]+", value) if part.strip()}
@@ -238,7 +239,7 @@ def _fingerprint(data):
 
 def build_task_router(get_db, auto_model, validate_auto, auto_values, auto_columns,
                       invalidate_cache, reset_schedule, running_ids, account_info=None,
-                      reconcile_groups=None) -> APIRouter:
+                      reconcile_groups=None, save_snapshot=None) -> APIRouter:
     router = APIRouter()
 
     def columns():
@@ -324,6 +325,7 @@ def build_task_router(get_db, auto_model, validate_auto, auto_values, auto_colum
                 _bad("enable/disable/delete 不接受 patch")
             patch = {}
         updated, skipped, candidates = [], list(skipped_by_type), []
+        full_by_id = {row["id"]: row for row in rows}
         for row in rows:
             if body.action == "enable" and row["type"] == "custom":
                 try:
@@ -355,6 +357,9 @@ def build_task_router(get_db, auto_model, validate_auto, auto_values, auto_colum
                 with _transaction(db):
                     unlocked(body.ids)
                     for aid, changes in candidates:
+                        if callable(save_snapshot):
+                            save_snapshot(aid, dict(full_by_id.get(aid) or {}),
+                                          "批量删除" if body.action == "delete" else "批量修改")
                         if body.action == "delete":
                             db.execute("DELETE FROM automations WHERE id=?", (aid,))
                             db.execute("DELETE FROM settings WHERE key=?", ("link_cred_" + str(aid),))
@@ -513,6 +518,9 @@ def build_task_router(get_db, auto_model, validate_auto, auto_values, auto_colum
                 with _transaction(db):
                     if body.mode == "replace":
                         unlocked(set(running_ids()) | {r["id"] for r in old})
+                        if callable(save_snapshot):
+                            for old_row in old:
+                                save_snapshot(old_row["id"], dict(old_row), "导入替换")
                         db.execute("DELETE FROM automations")
                         db.execute("DELETE FROM registration_events")
                         db.execute("DELETE FROM ai_flock_sessions")

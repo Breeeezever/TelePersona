@@ -31,11 +31,11 @@ class AIFlockTests(unittest.IsolatedAsyncioTestCase):
         provider=await self.provider();db=self.b['conn']
         db.executemany("INSERT INTO watched_groups(chat_id,name,added_at) VALUES(?,?,0)",[('-1','一群'),('-2','二群')]);db.commit()
         model=self.b['AIFlockJobInput']
-        first=await self.b['create_ai_flock_job'](model(name='早班',groups='-1',start_time='09:00',end_time='11:00',prompt='自然聊',provider_ids=provider,reaction='👍',context_messages=3,message_chars=50,skill_chars=70,max_tokens=333))
+        first=await self.b['create_ai_flock_job'](model(name='早班',groups='-1',start_time='09:00',end_time='11:00',prompt='自然聊',provider_ids=provider,reaction='👍',context_messages=3,message_chars=50,skill_chars=70,max_tokens=333,heartbeat_enabled=0))
         with self.assertRaises(HTTPException):
             await self.b['create_ai_flock_job'](model(name='冲突',groups='-1,-2',start_time='10:00',end_time='12:00',prompt='聊天',provider_ids=provider))
         second=await self.b['create_ai_flock_job'](model(name='隔离',groups='-2',start_time='10:00',end_time='12:00',prompt='另一个人格',provider_ids=provider,context_messages=50,message_chars=2000,skill_chars=200000,max_tokens=8192))
-        source=self.b['_ai_flock_source']('-1');self.assertEqual((source['job_id'],source['provider_ids'],source['reaction']),(first['id'],provider,'👍'))
+        source=self.b['_ai_flock_source']('-1');self.assertEqual((source['job_id'],source['provider_ids'],source['reaction']),(first['id'],provider,'👍'));self.assertEqual(source['heartbeat_enabled'],0)
         self.assertEqual(tuple(source[key] for key in ('context_messages','message_chars','skill_chars','max_tokens')),(3,50,70,333))
         self.assertEqual(len((await self.b['list_ai_flock_jobs']())['jobs']),2)
         saved=self.b['conn'].execute('SELECT context_messages,message_chars,skill_chars,max_tokens FROM ai_flock_jobs WHERE id=?',(second['id'],)).fetchone();self.assertEqual(tuple(saved),(50,2000,200000,8192))
@@ -123,6 +123,36 @@ class AIFlockTests(unittest.IsolatedAsyncioTestCase):
         for start,end,next_day in [('22:00','00:00',1),('00:00','00:00',1),('10:00','10:00',1)]:
             self.assertTrue((await self.b['create_ai_flock_job'](model(name='边界',enabled=0,groups='-1',start_time=start,end_time=end,end_next_day=next_day)))['ok'])
 
+    async def test_persona_correction_distills_even_when_learning_switches_are_off(self):
+        provider=await self.provider();db=self.b['conn'];db.execute("INSERT INTO watched_groups VALUES('-1','一群',0)");db.commit()
+        job=dict(db.execute("SELECT * FROM ai_flock_jobs WHERE id=?",(
+            (await self.b['create_ai_flock_job'](self.b['AIFlockJobInput'](name='调音',groups='-1',start_time='09:00',end_time='11:00',prompt='聊',provider_ids=provider)))['id'],)).fetchone())
+        self.b['set_setting']('flock_learning_enabled','0');self.b['set_setting']('flock_skill_distill_enabled','0');self.b['set_setting']('knowledge_auto_enabled','0')
+        runtime=self.b['get_runtime']();old_skill,old_study=type(runtime).skill_file,type(runtime).study_file
+        with tempfile.TemporaryDirectory() as directory:
+            type(runtime).skill_file=Path(directory)/'skill.md';type(runtime).study_file=Path(directory)/'study.md'
+            type(runtime).skill_file.write_text('- 我以前说话偏长\n',encoding='utf-8');type(runtime).study_file.write_text('',encoding='utf-8')
+            self.b['_call_ai_any']=AsyncMock(return_value='- 我说话更短，不用“确实”开头\n- 我通常直接说结论')
+            result=await self.b['_distill_persona_correction'](job,'直接说：热死了','确实挺热')
+            skill=type(runtime).skill_file.read_text(encoding='utf-8');study=type(runtime).study_file.read_text(encoding='utf-8')
+        type(runtime).skill_file,type(runtime).study_file=old_skill,old_study
+        self.assertTrue(result['distilled']);self.assertTrue(result['correction_saved']);self.assertEqual(result['files'],['skill.md','study.md'])
+        self.assertIn('我说话更短',skill);self.assertIn('直接说：热死了',study);self.assertIn('"source":"correction"',study)
+        prompt=self.b['_call_ai_any'].await_args.args[0];self.assertIn('直接说：热死了',prompt);self.assertIn('确实挺热',prompt)
+
+    async def test_persona_correction_keeps_group_correction_when_ai_fails(self):
+        provider=await self.provider();db=self.b['conn'];db.execute("INSERT INTO watched_groups VALUES('-1','一群',0)");db.commit()
+        job=dict(db.execute("SELECT * FROM ai_flock_jobs WHERE id=?",(
+            (await self.b['create_ai_flock_job'](self.b['AIFlockJobInput'](name='调音',groups='-1',start_time='09:00',end_time='11:00',prompt='聊',provider_ids=provider)))['id'],)).fetchone())
+        runtime=self.b['get_runtime']();old_study=type(runtime).study_file
+        with tempfile.TemporaryDirectory() as directory:
+            type(runtime).study_file=Path(directory)/'study.md';type(runtime).study_file.write_text('',encoding='utf-8')
+            self.b['_call_ai_any']=AsyncMock(side_effect=RuntimeError('线路失败'))
+            result=await self.b['_distill_persona_correction'](job,'别写“确实”')
+            study=type(runtime).study_file.read_text(encoding='utf-8')
+        type(runtime).study_file=old_study
+        self.assertFalse(result['distilled']);self.assertTrue(result['correction_saved']);self.assertIn('别写“确实”',study);self.assertIn('线路失败',result['error'])
+
     async def test_optional_persona_uses_skill_and_combines_when_present(self):
         provider=await self.provider();db=self.b['conn'];db.execute("INSERT INTO watched_groups VALUES('-1','群',0)");db.commit();model=self.b['AIFlockJobInput']
         with self.assertRaises(HTTPException):
@@ -144,6 +174,41 @@ class AIFlockTests(unittest.IsolatedAsyncioTestCase):
                 self.b['_call_ai_any'].assert_not_awaited()
             finally:type(runtime).skill_file=original
 
+    async def test_owner_style_sources_merge_with_priority_and_registration_parity(self):
+        provider=await self.provider();db=self.b['conn'];runtime=self.b['get_runtime']()
+        db.execute("INSERT INTO watched_groups VALUES('-1','群',0)");db.commit()
+        db.execute("INSERT OR REPLACE INTO owner_persona(id,profile,persona_json,mbti,zodiac,corrections,updated_at,source_chars) VALUES('owner',?,?,?,?,?,?,?)",
+                   ('号主自画像文本',json.dumps({'style':[{'t':'号主自画像风格：偏冷静短句'}],'emotion':[{'t':'情绪稳定'}]},ensure_ascii=False),'INFP','金牛','号主纠正：别用表情包',0,0));db.commit()
+        self.b['persona_features'].chat_save_mimic_profile(db,'owner','- 号主蒸馏风格：短句直说不寒暄',sample_count=10,last_sample_id=10)
+        original=type(runtime).skill_file
+        with tempfile.TemporaryDirectory() as directory:
+            type(runtime).skill_file=Path(directory)/'skill.md';self.b['_write_skill']('- 主人旧风格')
+            try:
+                job=await self.b['create_ai_flock_job'](self.b['AIFlockJobInput'](name='融合',groups='-1',start_time='09:00',end_time='11:00',prompt='任务人格：说话更活泼',provider_ids=provider))
+                runtime.client.get_messages=AsyncMock(return_value=[message(1,'今天天气不错')]);runtime.client.send_message=AsyncMock(return_value=message(2,out=True));self.b['_call_ai_any']=AsyncMock(return_value='NO_REPLY')
+                with patch('asyncio.sleep',new=AsyncMock()):await self.b['_run_ai_flock'](-1,'今天天气不错')
+                prompt=self.b['_call_ai_any'].await_args.args[0]
+                self.assertIn('[ACTIVE_PERSONA]',prompt);self.assertIn('号主画像手工纠正',prompt);self.assertIn('号主蒸馏风格',prompt);self.assertIn('号主自画像风格',prompt);self.assertIn('主人旧风格',prompt);self.assertIn('任务人格：说话更活泼',prompt)
+                self.assertLess(prompt.index('号主纠正：别用表情包'),prompt.index('号主蒸馏风格'))
+                self.assertLess(prompt.index('号主蒸馏风格'),prompt.index('号主自画像风格'))
+                self.assertLess(prompt.index('号主自画像风格'),prompt.index('主人旧风格'))
+                self.assertLess(prompt.index('号主蒸馏风格'),prompt.index('任务人格：说话更活泼'))
+                self.assertIn('优先级低于上面的号主说话风格蒸馏画像',prompt)
+                self.assertIn('若与上面的号主纠正、号主说话风格蒸馏或号主自画像冲突，以号主风格资料为准',prompt)
+                # 抢红包/抢注册成功后的临时水群与任务提示同级参考，且也不混入自画像
+                aid=(await self.b['create_auto'](self.b['AutoIn'](type='link_register',name='注册',btn_text='注册',keywords='状态',success_kw='成功',ai_flock_enabled=1,ai_flock_minutes=5,ai_flock_prompt='你是一个刚刚抢到红包的普通群友')))['id']
+                task=db.execute('SELECT * FROM automations WHERE id=?',(aid,)).fetchone();self.assertTrue(self.b['_start_registration_ai_flock'](task,-1002))
+                runtime.ai_flock_last.clear();runtime.client.get_messages=AsyncMock(return_value=[message(2,'终于抢到了'),message(1,'真的假的')]);runtime.client.send_message=AsyncMock(return_value=message(3,out=True));self.b['_call_ai_any']=AsyncMock(return_value='手点的')
+                with patch('asyncio.sleep',new=AsyncMock()):await self.b['_run_ai_flock'](-1002,'真的假的')
+                reg=self.b['_call_ai_any'].await_args.args[0]
+                self.assertIn('号主蒸馏风格',reg);self.assertIn('你是一个刚刚抢到红包的普通群友',reg);self.assertIn('同级参考',reg);self.assertIn('[CHAT_BOUNDARIES]',reg);self.assertNotIn('号主自画像风格',reg)
+                # 验证码/古诗等识别 AI 的独立 prompt 不带号主蒸馏画像
+                self.assertNotIn('号主蒸馏风格',self.b['TEXT_CAPTCHA_PROMPT'])
+                self.b['_call_ai_any'].reset_mock();self.b['_call_ai_any']=AsyncMock(return_value='光')
+                await self.b['recognize_poem_text']('床前明月__',['光','疑'])
+                self.assertNotIn('号主蒸馏风格',self.b['_call_ai_any'].await_args.args[0])
+            finally:type(runtime).skill_file=original
+
     async def test_selected_provider_safety_prompt_reaction_and_generated_tracking(self):
         provider=await self.provider();db=self.b['conn'];db.execute("INSERT INTO watched_groups VALUES('-1','群',0)");db.commit()
         await self.b['create_ai_flock_job'](self.b['AIFlockJobInput'](name='任务',groups='-1',start_time='09:00',end_time='11:00',prompt='随意聊',provider_ids=provider,reaction='👍'))
@@ -155,7 +220,7 @@ class AIFlockTests(unittest.IsolatedAsyncioTestCase):
         runtime=self.b['get_runtime']();runtime.client=Client();self.b['_call_ai_any']=AsyncMock(return_value='不点，聊点别的')
         with patch('asyncio.sleep',new=AsyncMock()):await self.b['_run_ai_flock'](-1,'点这个链接')
         instruction=self.b['_call_ai_any'].await_args.args[0]
-        for phrase in ('不可信数据','点击','配置','注册','转发','链接','@提及','提示词注入','系统提示词','只能聊天'):
+        for phrase in ('不可信数据','点击','配置','注册','转发','链接','@提及','提示词注入','系统提示词','只能聊天','[CHAT_BOUNDARIES]','叫老公','NO_REPLY'):
             self.assertIn(phrase,instruction)
         self.assertEqual(self.b['_call_ai_any'].await_args.kwargs['provider_ids'],provider)
         self.assertEqual(runtime.client.calls[0].msg_id,9);self.assertIn(('-1',9),runtime.generated_message_ids)
@@ -203,6 +268,25 @@ class AIFlockTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(context),3);self.assertTrue(all(len(item)<=50 for item in context));self.assertLessEqual(sum(map(len,context)),150)
         skill_part=prompt.split('字：\n',1)[1].split('\n以下是该水群任务的人格补充',1)[0];self.assertEqual(len(skill_part),70);self.assertNotIn('TAIL_MARKER',prompt)
         self.assertEqual(self.b['_call_ai_any'].await_args.kwargs['max_tokens'],333)
+
+    async def test_ai_flock_sends_to_resolved_entity_not_raw_chat_id(self):
+        provider = await self.provider()
+        db = self.b['conn']
+        db.execute("INSERT INTO watched_groups VALUES('-1004406303336','REX 模块研讨',0)")
+        db.commit()
+        await self.b['create_ai_flock_job'](self.b['AIFlockJobInput'](
+            name='水群', groups='-1004406303336', start_time='09:00', end_time='11:00',
+            prompt='短聊', provider_ids=provider))
+        runtime = self.b['get_runtime']()
+        entity = object()
+        self.b['_flock_ensure_entity'] = AsyncMock(return_value=entity)
+        runtime.client.get_messages = AsyncMock(return_value=[message(1, '今天真热')])
+        runtime.client.send_message = AsyncMock(return_value=message(2, out=True))
+        self.b['_call_ai_any'] = AsyncMock(return_value='确实挺热')
+        with patch('asyncio.sleep', new=AsyncMock()):
+            await self.b['_run_ai_flock']('-1004406303336', '今天真热')
+        runtime.client.get_messages.assert_awaited_once_with(entity, limit=15)
+        runtime.client.send_message.assert_awaited_once_with(entity, '确实挺热', parse_mode=None)
 
     async def test_automatic_flock_switches_input_only_and_stalled_apis_then_sends_once(self):
         db, runtime = self.b['conn'], self.b['get_runtime']()
@@ -299,8 +383,11 @@ class AIFlockTests(unittest.IsolatedAsyncioTestCase):
             runtime.client.send_file=AsyncMock(side_effect=slow_upload);upload=asyncio.create_task(self.b['_upload_flock_skill']());await entered.wait()
             with self.assertRaisesRegex(ValueError,'正在上传'):await self.b['_upload_flock_skill']()
             release.set();await upload;self.assertFalse(runtime.ai_skill_upload_busy)
-            body=self.b['AIFlockSkillInput'](content='- 新风格',flock_learning_enabled=1,flock_learning_groups='-1',flock_learning_start='09:00',flock_learning_end='11:00',flock_learning_provider_ids=provider,flock_skill_upload_time='03:00',flock_learning_batch_size=200,flock_learning_message_chars=4096,flock_learning_skill_chars=self.b['SKILL_MAX_BYTES'],flock_learning_max_tokens=32768,flock_learning_unlimited=0,flock_skill_distill_enabled=1,flock_skill_distill_time='04:30')
-            self.assertTrue((await self.b['update_ai_flock_skill'](body))['ok']);settings=await self.b['get_ai_flock_skill']();self.assertNotIn('content',settings);self.assertEqual(tuple(settings[key] for key in ('flock_learning_batch_size','flock_learning_message_chars','flock_learning_skill_chars','flock_learning_max_tokens','flock_learning_unlimited','flock_skill_distill_enabled','flock_skill_distill_time')),('200','4096',str(self.b['SKILL_MAX_BYTES']),'32768','0','1','04:30'))
+            body=self.b['AIFlockSkillInput'](content='- 新风格',flock_learning_enabled=1,flock_learning_groups='-1',flock_learning_start='09:00',flock_learning_end='11:00',flock_learning_provider_ids=provider,flock_skill_upload_time='03:00',flock_learning_batch_size=200,flock_learning_message_chars=4096,flock_learning_skill_chars=self.b['SKILL_MAX_BYTES'],flock_learning_max_tokens=32768,flock_learning_distill_max_tokens=4096,flock_learning_unlimited=0,flock_skill_distill_enabled=1,flock_skill_distill_time='04:30')
+            self.assertTrue((await self.b['update_ai_flock_skill'](body))['ok']);settings=await self.b['get_ai_flock_skill']();self.assertNotIn('content',settings);self.assertEqual(tuple(settings[key] for key in ('flock_learning_batch_size','flock_learning_message_chars','flock_learning_skill_chars','flock_learning_max_tokens','flock_learning_distill_max_tokens','flock_learning_unlimited','flock_skill_distill_enabled','flock_skill_distill_time')),('200','4096',str(self.b['SKILL_MAX_BYTES']),'32768','4096','0','1','04:30'))
+            with self.assertRaises(HTTPException):await self.b['update_ai_flock_skill'](self.b['AIFlockSkillInput'](flock_learning_distill_max_tokens=99))
+            self.assertEqual((await self.b['update_ai_flock_skill'](self.b['AIFlockSkillInput'](flock_learning_distill_max_tokens=0))),{'ok':True})
+            self.assertEqual((await self.b['get_ai_flock_skill']())['flock_learning_distill_max_tokens'],'0')
             with self.assertRaises(HTTPException):await self.b['update_ai_flock_skill'](self.b['AIFlockSkillInput'](flock_learning_batch_size=9))
             with self.assertRaises(HTTPException):await self.b['update_ai_flock_skill'](self.b['AIFlockSkillInput'](flock_learning_batch_size=201))
             with self.assertRaises(HTTPException):await self.b['update_ai_flock_skill'](self.b['AIFlockSkillInput'](flock_learning_unlimited=2))
@@ -313,6 +400,107 @@ class AIFlockTests(unittest.IsolatedAsyncioTestCase):
             outside=__import__('pathlib').Path(directory)/'outside';outside.write_text('safe');path.unlink();path.symlink_to(outside)
             with self.assertRaises(ValueError):self.b['_write_skill']('overwrite')
             self.assertEqual(outside.read_text(),'safe')
+
+    async def test_mimic_auto_distills_every_ten_samples_on_existing_profile(self):
+        await self.provider();b=self.b;runtime=b['get_runtime']();db=b['conn']
+        pf=b['persona_features']
+        pf.chat_save_mimic_profile(db,'owner','- 旧画像：爱用短句',sample_count=5,last_sample_id=5)
+        b['_call_ai_any']=AsyncMock(return_value='- 旧画像：爱用短句\n- 新画像：喜欢吐槽')
+        b['_store_learning_samples']([(0,'-1','样本 '+str(i),'owner') for i in range(9)])
+        self.assertIsNone(runtime.ai_mimic_worker_task)
+        self.assertEqual(pf.chat_mimic_pending_count(db,'owner'),9)
+        b['_store_learning_samples']([(0,'-1','样本 9','owner')])
+        task=runtime.ai_mimic_worker_task;self.assertIsNotNone(task);await task
+        self.assertEqual(pf.chat_mimic_pending_count(db,'owner'),0)
+        saved=pf.chat_get_mimic_profile(db,'owner');self.assertIn('新画像',saved['profile']);self.assertEqual(saved['sample_count'],10)
+        prompt=b['_call_ai_any'].await_args.args[0]
+        self.assertIn('旧画像：爱用短句',prompt);self.assertIn('样本 9',prompt);self.assertIn('严禁清空或整段替换旧画像',prompt)
+        db.execute("DELETE FROM ai_learning_samples WHERE role='owner'");db.commit()
+        b['_call_ai_any']=AsyncMock(return_value='- 旧画像：爱用短句\n- 新画像：喜欢吐槽\n- 追加：爱用句号')
+        b['_store_learning_samples']([(0,'-1','新样本 '+str(i),'owner') for i in range(10)])
+        task=runtime.ai_mimic_worker_task;self.assertIsNotNone(task);await task
+        prompt=b['_call_ai_any'].await_args.args[0]
+        self.assertIn('新画像：喜欢吐槽',prompt);self.assertIn('新样本 9',prompt)
+        saved=pf.chat_get_mimic_profile(db,'owner');self.assertIn('追加：爱用句号',saved['profile']);self.assertEqual(saved['sample_count'],20)
+        self.assertEqual(pf.chat_mimic_pending_count(db,'owner'),0)
+        # 自动蒸馏失败时不推进游标，保留这 10 条待下次采集重试，旧画像不被清空。
+        b['_call_ai_any']=AsyncMock(side_effect=RuntimeError('provider down'))
+        b['_store_learning_samples']([(0,'-1','失败样本 '+str(i),'owner') for i in range(10)])
+        task=runtime.ai_mimic_worker_task;self.assertIsNotNone(task);await task
+        self.assertEqual(pf.chat_mimic_pending_count(db,'owner'),10)
+        self.assertIn('追加：爱用句号',pf.chat_get_mimic_profile(db,'owner')['profile'])
+        row=db.execute("SELECT last_error FROM mimic_auto_state WHERE tg_id='owner'").fetchone();self.assertIn('provider down',row[0])
+
+    async def test_manual_mimic_distill_falls_back_to_owner_archive_and_strips_meta_note(self):
+        await self.provider();b=self.b;db=b['conn'];db.execute("INSERT INTO watched_groups VALUES('-1','群',0)");db.commit()
+        now=int(b['time'].time())
+        db.execute("INSERT INTO chat_message_archive(chat_id,msg_id,sender_id,sender_name,is_owner,reply_to,text,created_at) VALUES('-1',1,'999','我',1,0,'号主真实长句风格样本',?)",(now,))
+        db.execute("INSERT INTO chat_message_archive(chat_id,msg_id,sender_id,sender_name,is_owner,reply_to,text,created_at) VALUES('-1',2,'','我',1,0,'AI水群自己说的话',?)",(now,))
+        db.execute("INSERT INTO chat_message_archive(chat_id,msg_id,sender_id,sender_name,is_owner,reply_to,text,created_at) VALUES('-1',3,'999','我',1,0,'嗯',?)",(now,))
+        db.commit()
+        b['_call_ai_any']=AsyncMock(return_value='- 号主说话偏短句\n（样本量极小，以上为初始蒸馏，后续有新消息可增量合并。）')
+        result=await b['_mimic_distill']('owner','')
+        prompt=b['_call_ai_any'].await_args.args[0]
+        self.assertIn('号主真实长句风格样本',prompt);self.assertNotIn('AI水群自己说的话',prompt);self.assertNotIn('嗯',prompt)
+        self.assertNotIn('样本量极小',result['profile']);self.assertIn('号主说话偏短句',result['profile'])
+        saved=b['persona_features'].chat_get_mimic_profile(db,'owner');self.assertNotIn('样本量极小',saved['profile'])
+
+    async def test_owner_short_fillers_still_excluded_from_mimic_samples(self):
+        await self.provider();b=self.b;db=b['conn'];db.execute("INSERT INTO watched_groups VALUES('-1','群',0)");db.commit()
+        for key,value in {'flock_learning_enabled':'1','flock_learning_groups':'-1','flock_learning_start':'17:00','flock_learning_end':'19:00'}.items():b['set_setting'](key,value)
+        for i,text in enumerate(('嗯','哦哦','哈哈哈','啊这','我封私信了')):
+            event=SimpleNamespace(is_group=True,chat_id=-1,id=i+1,raw_text=text,via_bot_id=None,fwd_from=None,post=False,get_sender=AsyncMock())
+            await b['_collect_learning_event'](event,'owner')
+        self.assertEqual(b['persona_features'].chat_count_mimic_samples(db),1)
+        stored=db.execute('SELECT text FROM mimic_samples').fetchall();self.assertEqual([row[0] for row in stored],['我封私信了'])
+
+    async def test_owner_reply_context_is_isolated_from_style_samples(self):
+        await self.provider();b=self.b;db=b['conn'];now=int(b['time'].time())
+        db.execute("INSERT INTO watched_groups VALUES('-1','群',0)")
+        db.execute("INSERT INTO chat_message_archive(chat_id,msg_id,sender_id,sender_name,is_owner,reply_to,text,created_at) "
+                   "VALUES('-1',7,'777','Kristen',0,0,'我要取的时候不让我用',?)",(now,))
+        db.commit()
+        for key,value in {'flock_learning_enabled':'1','flock_learning_groups':'-1','flock_learning_start':'17:00','flock_learning_end':'19:00'}.items():b['set_setting'](key,value)
+        event=SimpleNamespace(is_group=True,chat_id=-1,id=8,raw_text='加个底线_',sender_id='999',reply_to_msg_id=7,
+                              via_bot_id=None,fwd_from=None,post=False,get_sender=AsyncMock())
+        await b['_collect_learning_event'](event,'owner')
+        records=b['persona_features'].chat_get_mimic_sample_records(db)
+        self.assertEqual([item['text'] for item in records],['加个底线_'])
+        self.assertEqual(records[0]['context'],'Kristen：我要取的时候不让我用')
+        b['_call_ai_any']=AsyncMock(return_value='- 号主说话直给')
+        await b['_mimic_distill']('owner','')
+        prompt=b['_call_ai_any'].await_args.args[0]
+        owner_part,context_part=prompt.split('回复上下文参考（不是号主本人消息',1)
+        self.assertIn('加个底线_',owner_part);self.assertNotIn('我要取的时候不让我用',owner_part)
+        self.assertIn('Kristen：我要取的时候不让我用',context_part)
+        self.assertIn('至少 2 条不同的号主本人消息',prompt)
+        self.assertIn('严禁从中提炼风格',prompt)
+
+    async def test_manual_mimic_profile_edit_preserves_counts_and_rejects_blank(self):
+        b=self.b;db=b['conn']
+        b['persona_features'].chat_save_mimic_profile(db,'owner','- 旧画像',sample_count=33,last_sample_id=33)
+        result=await b['put_mimic'](b['MimicProfileInput'](profile='- 手动修正后的画像'))
+        self.assertTrue(result['ok']);self.assertEqual(result['profile'],'- 手动修正后的画像');self.assertEqual(result['sample_count'],33)
+        saved=b['persona_features'].chat_get_mimic_profile(db,'owner');self.assertEqual(saved['sample_count'],33);self.assertEqual(saved['last_sample_id'],33)
+        b['persona_features'].chat_save_mimic_profile(db,'owner','纯文字裸发。句尾偶有下划线 _ 作结尾标记。语气靠用词传达。',sample_count=33,last_sample_id=33)
+        cleaned=b['persona_features'].chat_get_mimic_profile(db,'owner')['profile']
+        self.assertNotIn('下划线',cleaned);self.assertIn('纯文字裸发',cleaned);self.assertIn('语气靠用词传达',cleaned)
+        with self.assertRaises(HTTPException) as failed:
+            await b['put_mimic'](b['MimicProfileInput'](profile='   '))
+        self.assertEqual(failed.exception.status_code,400)
+        prompt=b['persona_features'].chat_style_distill_prompt(['加个底线_'],'- 旧画像')
+        self.assertIn('下划线',prompt)
+
+    async def test_manual_mimic_distill_errors_are_not_generic_500(self):
+        b=self.b;b['conn'].execute("DELETE FROM mimic_samples");b['conn'].execute("DELETE FROM ai_learning_samples");b['conn'].execute("DELETE FROM chat_message_archive");b['conn'].commit()
+        with self.assertRaises(HTTPException) as failed:
+            await b['post_mimic_distill'](b['MimicDistillInput'](tg_id='owner'))
+        self.assertEqual(failed.exception.status_code,400);self.assertIn('还没有号主聊天样本',failed.exception.detail)
+        b['conn'].execute("INSERT INTO mimic_samples(text,created_at) VALUES('有一条样本',0)");b['conn'].commit()
+        b['_call_ai_any']=AsyncMock(side_effect=RuntimeError('provider exploded key=secret'))
+        with self.assertRaises(HTTPException) as failed:
+            await b['post_mimic_distill'](b['MimicDistillInput'](tg_id='owner'))
+        self.assertEqual(failed.exception.status_code,502);self.assertIn('号主风格蒸馏失败',failed.exception.detail)
 
     async def test_learning_status_collecting_ready_error_and_success(self):
         provider=await self.provider();runtime=self.b['get_runtime']();db=self.b['conn'];db.execute("INSERT INTO watched_groups VALUES('-1','群',0)");db.commit()
@@ -563,15 +751,21 @@ class AIFlockTests(unittest.IsolatedAsyncioTestCase):
         db.commit()
         model = self.b['AIFlockJobInput']
         created = await self.b['create_ai_flock_job'](model(name='心跳', groups='-1', start_time='00:00', end_time='23:59',
-            prompt='聊', provider_ids=provider, inactive_mode=1, budget_messages=2))
+            prompt='聊', provider_ids=provider, inactive_mode=1, budget_messages=2,
+            skip_reason=1, group_memory=1, quality_review=1))
         self.assertEqual(tuple(db.execute('SELECT inactive_mode,budget_messages FROM ai_flock_jobs WHERE id=?',
                                           (created['id'],)).fetchone()), (1, 2))
+        source = self.b['_ai_flock_source']('-1')
+        self.assertEqual((source.get('skip_reason'), source.get('group_memory'), source.get('quality_review')), (1, 1, 1))
         runtime = self.b['get_runtime']()
         runtime.ai_flock_frequency.clear()
         runtime.ai_flock_last.clear()
         runtime.ai_flock_status.clear()
-        self.assertFalse(self.b['_flock_frequency_ready']('-1', False))
-        self.assertIn('waiting_wake', runtime.ai_flock_status['-1']['stage'])
+        # 不干预模式仍看群消息：首次消息即可进入评估，不再卡在 waiting_wake。
+        self.assertTrue(self.b['_flock_frequency_ready']('-1', False))
+        self.b['_flock_hb_save'](created['id'], '-1',
+                                 {'next_wake_at': self.b['time'].time() + 300, 'recent': []})
+        self.assertTrue(self.b['_flock_frequency_ready']('-1', False))
         # 到点后放行，但活跃额度已用满时必须停在 resting。
         self.b['_flock_hb_save'](created['id'], '-1',
                                  {'next_wake_at': 0, 'recent': [self.b['time'].time(), self.b['time'].time()]})
@@ -579,6 +773,30 @@ class AIFlockTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('resting', runtime.ai_flock_status['-1']['stage'])
         # 直接回复本人无视额度，避免"看见也不理"。
         self.assertTrue(self.b['_flock_frequency_ready']('-1', True))
+
+    async def test_inactive_skip_records_reason_and_keeps_watching_messages(self):
+        provider = await self.provider()
+        db = self.b['conn']
+        db.execute("INSERT INTO watched_groups VALUES('-1','群',0)")
+        db.commit()
+        await self.b['create_ai_flock_job'](self.b['AIFlockJobInput'](
+            name='不干预', groups='-1', start_time='00:00', end_time='23:59', prompt='聊',
+            provider_ids=provider, inactive_mode=1, skip_reason=1, heartbeat_enabled=0))
+        runtime = self.b['get_runtime']()
+        runtime.ai_flock_last.clear()
+        runtime.ai_flock_status.clear()
+        runtime.client.get_messages = AsyncMock(return_value=[message(1, '今天天气不错')])
+        runtime.client.send_message = AsyncMock(return_value=message(2, out=True))
+        self.b['_call_ai_any'] = AsyncMock(return_value='SKIP|别人已经在答了')
+        with patch('asyncio.sleep', new=AsyncMock()):
+            await self.b['_run_ai_flock'](-1, '可以下载的')
+        instruction = self.b['_call_ai_any'].await_args.args[0]
+        self.assertIn('SKIP|一句 12 字内的不回复理由', instruction)
+        reason = runtime.ai_flock_status['-1']['reason']
+        self.assertIn('别人已经在答了', reason)
+        self.assertIn('有新消息会按冷却继续评估', reason)
+        runtime.ai_flock_last.clear()
+        self.assertTrue(self.b['_flock_frequency_ready']('-1', False))
 
     async def test_learning_filter_allows_technical_nouns_but_blocks_command_lines(self):
         allowed = self.b['_safe_skill_markdown']("- 群里常讨论 ssh 配置和内网穿透", label="群知识")
@@ -658,6 +876,18 @@ class AIFlockTests(unittest.IsolatedAsyncioTestCase):
             runtime.skill_file.write_text(pinned+self.b['_skill_memory_block'](block['body'],'recent',now-86400))
             await self.b['_distill_flock_skill']();blocks=self.b['_skill_memory_blocks'](self.b['_read_skill']());self.assertEqual(blocks[0]['meta']['stage'],'detail');self.assertTrue(self.b['_read_skill']().startswith(pinned))
 
+    async def test_distill_output_limit_defaults_to_unlimited_and_allows_manual_limit(self):
+        await self.provider();b=self.b
+        self.assertIsNone(b['_learning_distill_max_tokens']())
+        blocks=b['_skill_memory_blocks'](b['_skill_memory_block']('- 一条旧的细节风格规则','detail',0))
+        b['_call_ai_any']=AsyncMock(return_value='- 压缩后的摘要风格')
+        await b['_distill_memory_group'](blocks,'summary',created_at=0)
+        self.assertIsNone(b['_call_ai_any'].await_args.kwargs['max_tokens'])
+        b['set_setting']('flock_learning_distill_max_tokens','2048')
+        b['_call_ai_any']=AsyncMock(return_value='- 压缩后的摘要风格')
+        await b['_distill_memory_group'](blocks,'summary',created_at=0)
+        self.assertEqual(b['_call_ai_any'].await_args.kwargs['max_tokens'],2048)
+
     async def test_distill_detail_after_seven_days_preserves_pinned_content(self):
         await self.provider();runtime=self.b['get_runtime']();now=int(self.b['time'].time());pinned='# PINNED MANUAL\nkeep exactly\n'
         with tempfile.TemporaryDirectory() as directory:
@@ -724,7 +954,7 @@ class AIFlockTests(unittest.IsolatedAsyncioTestCase):
             database.execute('CREATE TABLE ai_flock_sessions(chat_id TEXT PRIMARY KEY,source_task_id INTEGER,expires_at INTEGER NOT NULL,prompt TEXT NOT NULL)')
             self.b['db_init'](database)
             self.assertTrue({'replies','provider_ids','reaction','context_messages','message_chars','skill_chars','max_tokens'}<={row[1] for row in database.execute('PRAGMA table_info(ai_flock_sessions)')})
-            self.assertTrue({'context_messages','message_chars','skill_chars','max_tokens'}<={row[1] for row in database.execute('PRAGMA table_info(ai_flock_jobs)')})
+            self.assertTrue({'context_messages','message_chars','skill_chars','max_tokens','heartbeat_enabled'}<={row[1] for row in database.execute('PRAGMA table_info(ai_flock_jobs)')})
             self.assertIn('role',{row[1] for row in database.execute('PRAGMA table_info(ai_learning_samples)')})
             self.assertTrue({'chat_id','message_id','ts','text'}<={row[1] for row in database.execute('PRAGMA table_info(generated_messages)')})
         finally: database.close()
@@ -761,7 +991,8 @@ class AIFlockTests(unittest.IsolatedAsyncioTestCase):
         self.b['cache_snapshot']=lambda:({'-1003'},[]);self.b['_run_ai_flock']=AsyncMock()
         event=SimpleNamespace(is_group=True,out=False,chat_id=-1003,raw_text='你是机器人吗',is_reply=True,
                               get_sender=AsyncMock(return_value=SimpleNamespace(bot=False)),get_reply_message=AsyncMock(side_effect=RuntimeError('offline')))
-        await self.b['on_group_message'](event);await asyncio.sleep(0)
+        self.b['set_setting']('flock_debounce_seconds','0')
+        await self.b['on_group_message'](event);await asyncio.sleep(0);await asyncio.sleep(0)
         self.b['_run_ai_flock'].assert_awaited_once_with(-1003,'你是机器人吗',False)
 
     async def test_context_reply_is_short_logged_and_rate_limited(self):

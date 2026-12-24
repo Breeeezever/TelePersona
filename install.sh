@@ -91,6 +91,19 @@ else
     ok "可选依赖齐全"
 fi
 
+# ---------- 4.5 安装宿主 Agent（服务器管理） ----------
+# 面板容器/进程本身不提权；文件与命令由宿主 root Agent 通过 Unix socket 执行。
+if [ -f "$INSTALL_DIR/agent/install.sh" ]; then
+    ask "安装宿主 Agent（服务器管理）..."
+    if TG_PANEL_DATA_DIR="$INSTALL_DIR/data" bash "$INSTALL_DIR/agent/install.sh"; then
+        ok "宿主 Agent 已就绪"
+    else
+        warn "宿主 Agent 安装失败；面板仍可启动，服务器管理页会显示安装提示"
+    fi
+else
+    warn "未找到 agent/install.sh，跳过宿主 Agent"
+fi
+
 # ---------- 5. 生成 systemd 服务 ----------
 # 面板密码不再写进 unit 文件(unit 是 0644,任何本地用户都能读)。
 # 这里只放进 data/panel_password.txt(600),首次启动后会转成 scrypt 哈希并删除明文。
@@ -106,7 +119,10 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory=$INSTALL_DIR
-ExecStart=$INSTALL_DIR/venv/bin/python -m uvicorn main:app --host 0.0.0.0 --port $PORT --no-proxy-headers
+ExecStart=$INSTALL_DIR/venv/bin/python main.py
+Environment=PORT=$PORT
+Environment=TG_AGENT_SOCKET=/run/tg-persona-agent/agent.sock
+Environment=TG_AGENT_TOKEN_FILE=/run/tg-persona-agent/token
 Restart=always
 RestartSec=5
 
@@ -127,7 +143,12 @@ else
 fi
 
 # ---------- 7. 输出访问信息 ----------
-LOCAL_IP=$(hostname -I 2>/dev/null | awk '{print $1}' || echo "你的服务器IP")
+LOCAL_IP=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+(\.[0-9]+){3}$' | head -1 || true)
+if [ -z "$LOCAL_IP" ]; then
+    LOCAL_IP=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E ':' | head -1 || true)
+    [ -n "$LOCAL_IP" ] && LOCAL_IP="[$LOCAL_IP]"
+fi
+[ -n "$LOCAL_IP" ] || LOCAL_IP="你的服务器IP"
 echo ""
 echo "=============================================================="
 echo "  TG Persona 部署完成"

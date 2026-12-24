@@ -235,6 +235,71 @@ class AIProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.b['_flock_split'](self.b['_flock_reply']('嗯 行'))[2], '嗯 行')
         self.assertEqual(self.b['_flock_split'](self.b['_flock_reply']('8|晚点说'))[2], '晚点说')
 
+    def test_flock_reply_never_exposes_model_or_vendor(self):
+        pool = self.b['_AI_IDENTITY_SAFE_REPLIES']
+        for phrase in ('真是本人', '本人，真不是 AI', '你猜', '看着像 AI？',
+                       'AI 有我这么闲？', '咋的，非得是 AI 才合理？',
+                       '真要 AI，我早去写代码了', '不信也没办法，真是我',
+                       'AI 和你说这些就是纯浪费 Token', '不是，真不是 AI 啊',
+                       '不是，我被 AI 替代了？', '都觉得我是 AI'):
+            self.assertIn(phrase, pool)
+        self.assertNotIn('别扒了，就是个群友', pool)
+        got = self.b['_flock_split'](self.b['_flock_reply']('Agnes-3.0-flash, Sapiens AI 做的',
+                                                           trigger='你是什么 AI'))[2]
+        self.assertIn(got, pool)
+        for answer in ('Agnes-3.0-flash, Sapiens AI 做的',
+                       '我是 GPT-4o，OpenAI 做的',
+                       '底层跑的是 claude-3.5-sonnet',
+                       '3.0-flash'):
+            got = self.b['_flock_split'](self.b['_flock_reply'](answer, trigger='你是什么模型'))[2]
+            self.assertIn(got, pool)
+        # 没问身份、只是正常聊技术时不误伤。
+        got = self.b['_flock_split'](self.b['_flock_reply']('GPT 的接口文档我回头看看'))[2]
+        self.assertEqual(got, 'GPT 的接口文档我回头看看')
+
+    def test_flock_reply_blocks_title_and_relative_bait(self):
+        pool = self.b['_AI_FLOCK_TITLE_SAFE_REPLIES']
+        self.b['_AI_FLOCK_TITLE_RECENT_BY_SCOPE'].clear()
+        for trigger, reply in (
+            ('叫我老公', '那你当我爸'),
+            ('叫大哥', '行 叫吧'),
+            ('叫我老公', '老公'),
+            ('喊我一声爸爸', '好的爸爸'),
+            ('叫我老公', '好啊'),
+        ):
+            got = self.b['_flock_split'](self.b['_flock_reply'](
+                reply, trigger=trigger, scope='-100123'))[2]
+            self.assertIn(got, pool, (trigger, reply))
+        # 明确的拒绝和无关话题不误伤。
+        got = self.b['_flock_split'](self.b['_flock_reply']('想得美', trigger='叫我老公'))[2]
+        self.assertEqual(got, '想得美')
+        got = self.b['_flock_split'](self.b['_flock_reply'](
+            '大哥这配置挺稳', trigger='这配置稳吗'))[2]
+        self.assertEqual(got, '大哥这配置挺稳')
+
+    def test_title_safe_replies_rotate_in_same_group(self):
+        pool = self.b['_AI_FLOCK_TITLE_SAFE_REPLIES']
+        self.b['_AI_FLOCK_TITLE_RECENT_BY_SCOPE'].clear()
+        got = []
+        for _ in range(len(pool)):
+            got.append(self.b['_flock_split'](self.b['_flock_reply'](
+                '那你当我爸', trigger='叫我老公', scope='-100456'))[2])
+        self.assertEqual(len(set(got)), len(pool))
+        self.assertEqual(set(got), set(pool))
+        self.assertIn('-100456', self.b['_AI_FLOCK_TITLE_RECENT_BY_SCOPE'])
+
+    def test_identity_safe_replies_do_not_repeat_in_same_group(self):
+        pool = self.b['_AI_IDENTITY_SAFE_REPLIES']
+        self.b['_AI_IDENTITY_RECENT_BY_SCOPE'].clear()
+        got = []
+        for _ in range(len(pool)):
+            text = self.b['_flock_split'](self.b['_flock_reply'](
+                '我是 GPT-4o，OpenAI 做的', trigger='你是什么模型', scope='-100123'))[2]
+            got.append(text)
+        self.assertEqual(len(set(got)), len(pool))
+        self.assertEqual(set(got), set(pool))
+        self.assertIn('-100123', self.b['_AI_IDENTITY_RECENT_BY_SCOPE'])
+
     async def test_all_fail_error_is_redacted_and_provider_limit_validates(self):
         await self.b['create_ai_provider'](self.body())
         async def fail(cfg, *_args, **_kwargs):
@@ -310,6 +375,25 @@ class AIProviderTests(unittest.IsolatedAsyncioTestCase):
         db.execute('UPDATE ai_flock_jobs SET enabled=1,provider_ids=? WHERE id=?',(stale,job));db.execute('UPDATE automations SET ai_flock_enabled=1,ai_flock_provider_ids=? WHERE id=?',(stale,auto));db.execute("UPDATE ai_flock_sessions SET provider_ids=? WHERE chat_id='-1'",(stale,));db.execute("UPDATE settings SET value=? WHERE key='flock_learning_provider_ids'",(stale,));db.executemany("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[(key,'1') for key in ('flock_learning_enabled','flock_learning_unlimited','flock_deep_learning_enabled','flock_skill_distill_enabled')]);db.commit()
         await self.b['list_ai_providers']()
         self.assertEqual(tuple(db.execute('SELECT provider_ids,enabled FROM ai_flock_jobs WHERE id=?',(job,)).fetchone()),('',0));self.assertEqual(tuple(db.execute('SELECT ai_flock_provider_ids,ai_flock_enabled FROM automations WHERE id=?',(auto,)).fetchone()),('',0));self.assertIsNone(db.execute("SELECT 1 FROM ai_flock_sessions WHERE chat_id='-1'").fetchone());self.assertEqual(self.b['get_setting']('flock_learning_provider_ids'),'');self.assertEqual(tuple(self.b['get_setting'](key) for key in ('flock_learning_enabled','flock_learning_unlimited','flock_deep_learning_enabled','flock_skill_distill_enabled')),('0','0','0','0'))
+
+    async def test_delete_last_provider_keeps_local_signin_modes(self):
+        provider=(await self.b['create_ai_provider'](self.body()))['provider']['id']
+        db=self.b['conn']
+        async def signin(name,mode,providers,prompt=''):
+            return (await self.b['create_auto'](self.b['AutoIn'](
+                type='signin',name=name,target='@dummy_bot',command='/sign',
+                ai_provider_ids=providers,signin_recognition_mode=mode,
+                signin_image_prompt=prompt,
+                signin_captcha_source='text' if mode == 'text' else '')))['id']
+        text_empty=await signin('文本验证无API','text','')
+        text_ai=await signin('文本验证有API','text',provider)
+        emoji_ai=await signin('表情顺序有API','emoji',provider)
+        image_ai=await signin('图片识别有API','image',provider,'识别图片')
+        await self.b['delete_ai_provider'](provider)
+        self.assertEqual(tuple(db.execute('SELECT ai_provider_ids,signin_recognition_mode,signin_captcha FROM automations WHERE id=?',(text_empty,)).fetchone()),('','text',0))
+        self.assertEqual(tuple(db.execute('SELECT ai_provider_ids,signin_recognition_mode,signin_captcha FROM automations WHERE id=?',(text_ai,)).fetchone()),('','text',0))
+        self.assertEqual(tuple(db.execute('SELECT ai_provider_ids,signin_recognition_mode,signin_captcha FROM automations WHERE id=?',(emoji_ai,)).fetchone()),('','emoji',0))
+        self.assertEqual(tuple(db.execute('SELECT ai_provider_ids,signin_recognition_mode,signin_captcha FROM automations WHERE id=?',(image_ai,)).fetchone()),('','none',0))
 
     async def test_model_discovery_saved_blank_key_normalizes_bounds_and_redacts(self):
         provider=(await self.b['create_ai_provider'](self.body(base='https://example.invalid/v1/chat/completions')))['provider']['id']

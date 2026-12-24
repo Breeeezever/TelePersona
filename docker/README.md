@@ -1,5 +1,7 @@
 # TG Persona · Docker 部署
 
+> 服务器管理需要在宿主机安装一次宿主 Agent（容器不提权）：`curl -fsSL https://raw.githubusercontent.com/MakkaPakka518/TG-Persona/main/agent/install.sh | sudo bash`。默认数据卷为 `tg-persona-data`；自定义卷名时加 `TG_PANEL_DATA_DIR=/var/lib/docker/volumes/<卷名>/_data`。systemd 安装会自动完成，Docker 用户需要手动执行一次。
+
 Docker 版和 systemd 版共用同一套代码，区别只在进程守护、数据目录和更新入口。镜像支持 `linux/amd64` 与 `linux/arm64`。
 
 > **只选一种部署方式。** 已经用 systemd 装过的机器不要再装 Docker 版；两套同时跑会抢端口或重复执行签到、水群。怎么选见主 README 的[「30 秒选型」](../README.md#deploy)。
@@ -62,4 +64,4 @@ PANEL_PASSWORD='至少六位' docker compose up -d --build
 
 ## 端口与反向代理
 
-容器内固定监听 `8090`，宿主机端口由 `PORT` 控制。反向代理时把 `TRUSTED_PROXIES` 设为代理地址，并确保代理覆盖 `X-Forwarded-For` / `X-Forwarded-Proto`。
+容器内固定监听 `8090`，默认 IPv6 双栈（同时接受 IPv4 / IPv6，内核不支持 IPv6 时自动回退 IPv4），宿主机端口由 `PORT` 控制。反向代理时把 `TRUSTED_PROXIES` 设为代理地址（支持 IPv6 和 CIDR），并确保代理覆盖 `X-Forwarded-For` / `X-Forwarded-Proto`。

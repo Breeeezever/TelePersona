@@ -7,9 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import data_migration as migration
-
-
+from app import data_migration as migration
 def database(path, statements):
     db=sqlite3.connect(path)
     try:
@@ -44,6 +42,32 @@ class DataMigrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'密码错误|损坏'): migration.stage_package(self.base,tampered,'backup-password','1.16.1')
         self.assertFalse(migration._allowed('../data/config.db'));self.assertFalse(migration._allowed('data/accounts/bad/config.db'))
         shutil.rmtree(export_work);shutil.rmtree(stage)
+
+    def test_mimic_style_and_distill_state_migration_round_trip(self):
+        directory=self.data/'accounts'/self.aid
+        database(directory/'config.db',[
+            ("CREATE TABLE mimic_profiles(tg_id TEXT PRIMARY KEY,profile TEXT,sample_count INTEGER,last_sample_id INTEGER,updated_at INTEGER)",()),
+            ("INSERT INTO mimic_profiles VALUES(?,?,?,?,?)",('owner','- 旧画像：爱用短句',20,10,123456)),
+            ("CREATE TABLE mimic_samples(id INTEGER PRIMARY KEY,text TEXT,created_at INTEGER)",()),
+            ("INSERT INTO mimic_samples VALUES(?,?,?)",(1,'蒸馏用号主样本',123456)),
+            ("CREATE TABLE mimic_auto_state(tg_id TEXT PRIMARY KEY,cursor INTEGER,last_run_at INTEGER,last_error TEXT)",()),
+            ("INSERT INTO mimic_auto_state VALUES(?,?,?,?)",('owner',1,123456,'')),
+            ("CREATE TABLE owner_persona(id TEXT PRIMARY KEY,profile TEXT,persona_json TEXT,mbti TEXT,zodiac TEXT,corrections TEXT,updated_at INTEGER,source_chars INTEGER)",()),
+            ("INSERT INTO owner_persona VALUES(?,?,?,?,?,?,?,?)",('owner','- 号主自画像','{}','INFP','金牛','别用波浪号',123456,88)),
+            ("CREATE TABLE chat_message_archive(id INTEGER PRIMARY KEY,chat_id TEXT,text TEXT,created_at INTEGER)",()),
+            ("INSERT INTO chat_message_archive VALUES(?,?,?,?)",(1,'-1','归档消息',123456)),
+        ])
+        package,work=migration.create_package(self.base,self.data,[self.aid],'2.9.38','backup-password')
+        _,_,stage=migration.stage_package(self.base,package,'backup-password','2.9.38')
+        restored=sqlite3.connect(stage/'new/data/accounts'/self.aid/'config.db')
+        try:
+            self.assertEqual(restored.execute("SELECT profile,sample_count FROM mimic_profiles WHERE tg_id='owner'").fetchone(),('- 旧画像：爱用短句',20))
+            self.assertEqual(restored.execute("SELECT text FROM mimic_samples").fetchone()[0],'蒸馏用号主样本')
+            self.assertEqual(restored.execute("SELECT cursor FROM mimic_auto_state WHERE tg_id='owner'").fetchone()[0],1)
+            self.assertEqual(restored.execute("SELECT corrections FROM owner_persona WHERE id='owner'").fetchone()[0],'别用波浪号')
+            self.assertEqual(restored.execute("SELECT text FROM chat_message_archive").fetchone()[0],'归档消息')
+        finally: restored.close()
+        shutil.rmtree(work);shutil.rmtree(stage)
 
     def test_skill_five_mib_migration_boundary(self):
         skill=self.data/'skill.md';skill.write_bytes(b'A'*migration.SKILL_MAX_BYTES)
@@ -145,6 +169,76 @@ class DataMigrationTests(unittest.TestCase):
         migration._atomic_json(marker,{'phase':'rolling_back','id':restore_id,'stage':stage.name});self.data.replace(failed);old.replace(self.data)
         self.assertEqual(migration.prepare_startup_restore(self.base),'rolled_back');self.assertTrue((self.data/'current-marker').is_file())
         self.assertEqual(migration.prepare_startup_restore(self.base),'rolled_back');self.assertFalse(failed.exists());self.assertFalse(stage.exists());shutil.rmtree(export_work,ignore_errors=True)
+
+
+    def test_full_account_capacity_export_can_be_imported(self):
+        ids = [self.aid] + [f"{i:032x}" for i in range(migration.MAX_ACCOUNTS - 2)]
+        database(self.data / 'config.db', [
+            ("INSERT INTO accounts VALUES(?,?,?)", (aid, 'Fixture', 2)) for aid in ids[1:]
+        ])
+        for directory in [self.data, *(self.data / 'accounts' / aid for aid in ids)]:
+            directory.mkdir(parents=True, exist_ok=True)
+            for name in migration.ACCOUNT_FILES:
+                path = directory / name
+                if path.exists():
+                    continue
+                if name.endswith(('.db', '.session')):
+                    database(path, [("CREATE TABLE fixture(id INTEGER PRIMARY KEY)", ())])
+                else:
+                    path.write_text('fixture', encoding='utf-8')
+        package, _ = migration.create_package(self.base, self.data, ids, '2.9.10', 'backup-password')
+        _, preview, _ = migration.stage_package(self.base, package, 'backup-password', '2.9.10')
+        self.assertEqual(preview['accounts'], migration.MAX_ACCOUNTS)
+        self.assertEqual(preview['files'], migration.MAX_ACCOUNTS * len(migration.ACCOUNT_FILES))
+
+    def test_systemd_swap_resumes_after_directory_move_before_marker_write(self):
+        package, _ = migration.create_package(self.base, self.data, [self.aid], '2.9.10', 'backup-password')
+        rid, _, stage = migration.stage_package(self.base, package, 'backup-password', '2.9.10')
+        migration.arm_restore(self.base, rid, stage)
+        save = migration._atomic_json
+
+        def interrupted(marker, value):
+            if value['phase'] == 'booting':
+                raise OSError('marker write interrupted')
+            save(marker, value)
+
+        with patch.object(migration, '_atomic_json', interrupted):
+            with self.assertRaisesRegex(OSError, 'marker write interrupted'):
+                migration.prepare_startup_restore(self.base)
+        self.assertFalse((stage / 'new/data').exists())
+        self.assertEqual(migration.prepare_startup_restore(self.base), 'booting')
+        self.assertTrue((self.data / 'tg.session').is_file())
+        migration.finish_startup_restore(self.base)
+        self.assertEqual(migration.prepare_startup_restore(self.base), 'none')
+
+    def test_mount_swap_and_rollback_keep_sources_until_copy_completes(self):
+        package, _ = migration.create_package(self.base, self.data, [self.aid], '2.9.10', 'backup-password')
+        rid, _, stage = migration.stage_package(self.base, package, 'backup-password', '2.9.10')
+        session = self.data / 'tg.session'
+        database(session, [("INSERT INTO sessions VALUES(?)", (9,))])
+        expected_old = session.read_bytes()
+        expected_new = (stage / 'new/data/tg.session').read_bytes()
+        migration.arm_restore(self.base, rid, stage)
+
+        def copy_session_then_interrupt(source, destination, keep):
+            shutil.copy2(source / 'tg.session', destination / 'tg.session')
+            raise OSError('copy interrupted')
+
+        with patch.object(migration.os.path, 'ismount', return_value=True):
+            with patch.object(migration, '_copy_tree_entries', copy_session_then_interrupt):
+                with self.assertRaisesRegex(OSError, 'copy interrupted'):
+                    migration.prepare_startup_restore(self.base)
+            self.assertEqual(migration.prepare_startup_restore(self.base), 'booting')
+            self.assertEqual(session.read_bytes(), expected_new)
+            self.assertTrue((self.data / 'accounts' / self.aid / 'config.db').is_file())
+            with patch.object(migration, '_copy_tree_entries', copy_session_then_interrupt):
+                with self.assertRaisesRegex(OSError, 'copy interrupted'):
+                    migration.prepare_startup_restore(self.base)
+            self.assertEqual(migration.prepare_startup_restore(self.base), 'rolled_back')
+            self.assertEqual(session.read_bytes(), expected_old)
+            self.assertTrue((self.data / 'accounts' / self.aid / 'config.db').is_file())
+            migration.finish_startup_restore(self.base)
+            self.assertEqual(migration.prepare_startup_restore(self.base), 'none')
 
 
 if __name__=='__main__':unittest.main()
