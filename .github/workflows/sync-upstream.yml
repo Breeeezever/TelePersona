@@ -2,7 +2,7 @@ name: Sync upstream (anchored)
 
 on:
   schedule:
-    - cron: "45 15 * * *"
+    - cron: "45 15 * * 3"
   workflow_dispatch:
 
 permissions:
@@ -22,7 +22,7 @@ jobs:
       UPSTREAM: "MakkaPakka518/TG-Persona"
       UPSTREAM_BRANCH: "main"
       FORK_BRANCH: "main"
-      BIWEEKLY: "false"
+      BIWEEKLY: "true"
       SNAPSHOT_BASE: ""
     steps:
       - name: Sync and verify the default branch
